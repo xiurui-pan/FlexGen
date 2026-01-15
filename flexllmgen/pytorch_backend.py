@@ -166,6 +166,11 @@ class TorchDevice:
 
         self.dev = torch.device(name)
         self.device_type = DeviceType.convert(self.dev.type)
+        
+        global TorchCompressedDevice
+        if TorchCompressedDevice is None:
+            fix_recursive_import()
+            
         self.compressed_device = TorchCompressedDevice(self)
 
         self.links = {}
@@ -288,7 +293,8 @@ class TorchDevice:
         num_head, hidden_size, prompt_len, gen_len, gpu_batch_size = (
             config.n_head, config.input_dim, task.prompt_len, task.gen_len,
             policy.gpu_batch_size)
-        shape = (prompt_len + gen_len - 1, gpu_batch_size * num_head, hidden_size // num_head)
+        n_kv_head = getattr(config, 'n_kv_head', num_head)
+        shape = (prompt_len + gen_len - 1, gpu_batch_size * n_kv_head, hidden_size // num_head)
         # NOTE: disable pin_memory due to high memory overhead
         pin_memory = False
         k_cache = self.allocate(shape, np.float16, pin_memory=pin_memory)
@@ -296,7 +302,7 @@ class TorchDevice:
         return k_cache, v_cache
 
     def mha(self, inputs, attention_mask, w_q, b_q, w_k, b_k, w_v, b_v,
-            w_out, b_out, w_ln, b_ln, n_head, donate, compress_cache, comp_config):
+            w_out, b_out, w_ln, b_ln, n_head, n_kv_head, gqa, donate, compress_cache, comp_config):
         """Multi-head attention (prefill phase)."""
         # decompress weights
         if w_q.device.device_type == DeviceType.COMPRESSED:
@@ -315,34 +321,42 @@ class TorchDevice:
         q = F.linear(hidden, w_q.data, bias=b_q.data) * scaling
         k = F.linear(hidden, w_k.data, bias=b_k.data)
         v = F.linear(hidden, w_v.data, bias=b_v.data)
-        # shape: (b, s, n_head, head_dim)
-        q = q.view(b, s, n_head, head_dim)
-        k = k.view(b, s, n_head, head_dim)
-        v = v.view(b, s, n_head, head_dim)
 
-        # shape: (b * n_head, s, head_dim)
-        q = q.permute(0, 2, 1, 3).reshape(b * n_head, s, head_dim)
-        # shape: (b * n_head, head_dim, s)
-        k = k.permute(0, 2, 3, 1).reshape(b * n_head, head_dim, s)
-        # shape: (b * n_head, s, head_dim)
-        v = v.permute(0, 2, 1, 3).reshape(b * n_head, s, head_dim)
+        if gqa:
+            q = q.view(b, s, n_head, head_dim)
+            k = k.view(b, s, n_kv_head, head_dim)
+            v = v.view(b, s, n_kv_head, head_dim)
 
-        # shape: (b * n_head, s, s)
+            q = q.permute(0, 2, 1, 3).reshape(b * n_head, s, head_dim)
+            k = k.permute(0, 2, 3, 1).reshape(b * n_kv_head, head_dim, s)
+            v = v.permute(0, 2, 1, 3).reshape(b * n_kv_head, s, head_dim)
+
+            # 保存原始的k和v用于缓存（在repeat之前）
+            k_cache_raw = k
+            v_cache_raw = v
+            
+            k = k.repeat_interleave(n_head // n_kv_head, dim=0)
+            v = v.repeat_interleave(n_head // n_kv_head, dim=0)
+        else:
+            q = q.view(b, s, n_head, head_dim)
+            k = k.view(b, s, n_head, head_dim)
+            v = v.view(b, s, n_head, head_dim)
+
+            q = q.permute(0, 2, 1, 3).reshape(b * n_head, s, head_dim)
+            k = k.permute(0, 2, 3, 1).reshape(b * n_head, head_dim, s)
+            v = v.permute(0, 2, 1, 3).reshape(b * n_head, s, head_dim)
+
         attn_weights = torch.bmm(q, k)
 
-        # shape: (b, 1, s, s)
         idx = torch.arange(s, device=self.dev)
         causal_mask = (idx <= idx.view(s, 1)).view(1, 1, s, s)
         mask = attention_mask.data.view(b, 1, 1, s) & causal_mask
 
-        # shape: (b, n_head, s, s)
         attn_weights = attn_weights.view(b, n_head, s, s)
         attn_weights = torch.where(mask, attn_weights, -1e4)
         attn_weights = attn_weights.view(b * n_head, s, s)
         attn_weights = F.softmax(attn_weights, dim=2)
-        # shape: (b, n_head, s, head_dim)
         value = torch.bmm(attn_weights, v).view(b, n_head, s, head_dim)
-        # shape: (b, s, h)
         value = value.transpose(1, 2).reshape(b, s, h)
         value = F.linear(value, w_out.data, bias=b_out.data)
 
@@ -351,9 +365,14 @@ class TorchDevice:
         if donate[0]: inputs.delete()
         if donate[1]: attention_mask.delete()
 
-        # (s, b * n_head, head_dim)
-        k = k.permute(2, 0, 1)
-        v = v.permute(1, 0, 2)
+        if gqa:
+            k = k_cache_raw.view(b, n_kv_head, head_dim, s)
+            v = v_cache_raw.view(b, n_kv_head, s, head_dim)
+            k = k.permute(3, 0, 1, 2).reshape(s, b * n_kv_head, head_dim)
+            v = v.permute(2, 0, 1, 3).reshape(s, b * n_kv_head, head_dim)
+        else:
+            k = k.permute(2, 0, 1)
+            v = v.permute(1, 0, 2)
 
         if compress_cache:
             k = self.compressed_device.compress(k, comp_config)
@@ -365,7 +384,7 @@ class TorchDevice:
         return TorchTensor.create_from_torch(value, self), k, v
 
     def mha_gen(self, inputs, attention_mask, w_q, b_q, w_k, b_k, w_v, b_v,
-                w_out, b_out, w_ln, b_ln, n_head, k_cache, v_cache, donate,
+                w_out, b_out, w_ln, b_ln, n_head, n_kv_head, gqa, k_cache, v_cache, donate,
                 attn_sparsity, compress_cache, comp_config):
         """Multi-head attention (decoding phase)."""
         # decompress weights
@@ -382,39 +401,45 @@ class TorchDevice:
 
         hidden = F.layer_norm(inputs.data, (h,), weight=w_ln.data, bias=b_ln.data)
 
-        # shape: (b, 1, h)
         q = F.linear(hidden, w_q.data, bias=b_q.data) * scaling
         k = F.linear(hidden, w_k.data, bias=b_k.data)
         v = F.linear(hidden, w_v.data, bias=b_v.data)
-        # shape: (b, 1, n_head, head_dim)
-        q = q.view(b, tgt_s, n_head, head_dim)
-        k = k.view(b, tgt_s, n_head, head_dim)
-        v = v.view(b, tgt_s, n_head, head_dim)
 
-        # shape: (b * n_head, 1, head_dim)
-        q = q.permute(0, 2, 1, 3).reshape(b * n_head, tgt_s, head_dim)
-        # shape: (1, b * n_head, head_dim)
-        k_new = k.permute(1, 0, 2, 3).reshape(tgt_s, b * n_head, head_dim)
-        # shape: (1, b * n_head, head_dim)
-        v_new = v.permute(1, 0, 2, 3).reshape(tgt_s, b * n_head, head_dim)
+        if gqa:
+            q = q.view(b, tgt_s, n_head, head_dim)
+            k = k.view(b, tgt_s, n_kv_head, head_dim)
+            v = v.view(b, tgt_s, n_kv_head, head_dim)
+
+            q = q.permute(0, 2, 1, 3).reshape(b * n_head, tgt_s, head_dim)
+            k_new = k.permute(1, 0, 2, 3).reshape(tgt_s, b * n_kv_head, head_dim)
+            v_new = v.permute(1, 0, 2, 3).reshape(tgt_s, b * n_kv_head, head_dim)
+        else:
+            q = q.view(b, tgt_s, n_head, head_dim)
+            k = k.view(b, tgt_s, n_head, head_dim)
+            v = v.view(b, tgt_s, n_head, head_dim)
+
+            q = q.permute(0, 2, 1, 3).reshape(b * n_head, tgt_s, head_dim)
+            k_new = k.permute(1, 0, 2, 3).reshape(tgt_s, b * n_head, head_dim)
+            v_new = v.permute(1, 0, 2, 3).reshape(tgt_s, b * n_head, head_dim)
 
         if isinstance(k_cache, TorchTensor):
             if attn_sparsity >= 1.0:  # Dense attention
+                cache_num_heads = n_kv_head if gqa else n_head
                 if compress_cache:
-                    # shape: (s, b * n_head, head_dim)
                     k = k_cache.device.decompress(k_cache)[:src_s]
                     v = v_cache.device.decompress(v_cache)[:src_s]
                 else:
-                    # shape: (s, b * n_head, head_dim)
                     k = k_cache.data[:src_s]
                     v = v_cache.data[:src_s]
                 k[src_s - 1:src_s] = k_new
                 v[src_s - 1:src_s] = v_new
 
-                # shape: (b * n_head, head_dim, s)
-                k = k.permute(1, 2, 0).reshape(b * n_head, head_dim, src_s)
-                # shape: (b * n_head, s, head_dim)
-                v = v.permute(1, 0, 2).reshape(b * n_head, src_s, head_dim)
+                k = k.permute(1, 2, 0).reshape(b * cache_num_heads, head_dim, src_s)
+                v = v.permute(1, 0, 2).reshape(b * cache_num_heads, src_s, head_dim)
+
+                if gqa:
+                    k = k.repeat_interleave(n_head // n_kv_head, dim=0)
+                    v = v.repeat_interleave(n_head // n_kv_head, dim=0)
 
                 if k.is_cuda:
                     value = self._attention_value(q, k, v, attention_mask.data,
@@ -425,11 +450,13 @@ class TorchDevice:
                     value = self._attention_value(q, k, v, attention_mask.data,
                         b, src_s, tgt_s, n_head, head_dim).cuda().half()
             else:  # Sparse attention
-                # shape: (s, b * n_head, head_dim)
+                cache_num_heads = n_kv_head if gqa else n_head
                 k = k_cache.data[:src_s]
                 k[src_s - 1:src_s] = k_new
-                # shape: (b * n_head, head_dim, s)
-                k = k.permute(1, 2, 0).reshape(b * n_head, head_dim, src_s)
+                k = k.permute(1, 2, 0).reshape(b * cache_num_heads, head_dim, src_s)
+
+                if gqa:
+                    k = k.repeat_interleave(n_head // n_kv_head, dim=0)
 
                 if k.is_cuda:
                     value = self._sparse_attention_value(q, k, v_new, v_cache,
@@ -444,7 +471,7 @@ class TorchDevice:
             assert attn_sparsity >= 1.0
             value = self._mixed_device_attention(q, k_cache, v_cache,
                 k_new, v_new, attention_mask.data, b, src_s, tgt_s,
-                n_head, head_dim)
+                n_head, head_dim, n_kv_head, gqa)
 
         # shape: (b, 1, h)
         value = value.transpose(1, 2).view(b, tgt_s, h)
@@ -521,43 +548,41 @@ class TorchDevice:
         return torch.bmm(attn_weights, v).view(b, n_head, tgt_s, head_dim)
 
     def _mixed_device_attention(self, q, k_cache, v_cache, k_new, v_new,
-            mask, b, src_s, tgt_s, n_head, head_dim):
-        # The caches are stored on both gpu and cpu.
-        # Compute attention on gpu for caches stored on gpu.
-        # Compute attention on cpu for caches stored on cpu.
+            mask, b, src_s, tgt_s, n_head, head_dim, n_kv_head, gqa):
+        cache_num_heads = n_kv_head if gqa else n_head
         k_gpu, k_cpu = k_cache[0].data, k_cache[1].data
         v_gpu, v_cpu = v_cache[0].data, v_cache[1].data
         seg = k_gpu.shape[1]
 
-        # Compute GPU part
-        b_gpu = seg // n_head
-        q_gpu = q[:seg]
-        # shape: (s, b * n_head, head_dim)
+        b_gpu = seg // cache_num_heads
+        q_gpu = q[:b_gpu * n_head]
         k_gpu = k_gpu[:src_s, :seg, :]
         v_gpu = v_gpu[:src_s, :seg, :]
         k_gpu[src_s-1:src_s, :, :] = k_new[:, :seg, :]
         v_gpu[src_s-1:src_s, :, :] = v_new[:, :seg, :]
-        # shape: (b * n_head, head_dim, s)
-        k_gpu = k_gpu.permute(1, 2, 0)
-        # shape: (b * n_head, s, head_dim)
-        v_gpu = v_gpu.permute(1, 0, 2)
+        k_gpu = k_gpu.permute(1, 2, 0).reshape(b_gpu * cache_num_heads, head_dim, src_s)
+        v_gpu = v_gpu.permute(1, 0, 2).reshape(b_gpu * cache_num_heads, src_s, head_dim)
+
+        if gqa:
+            k_gpu = k_gpu.repeat_interleave(n_head // n_kv_head, dim=0)
+            v_gpu = v_gpu.repeat_interleave(n_head // n_kv_head, dim=0)
 
         mask_gpu = mask[:b_gpu].cuda()
         value_gpu = self._attention_value(q_gpu, k_gpu, v_gpu, mask_gpu,
             b_gpu, src_s, tgt_s, n_head, head_dim)
 
-        # Compute CPU Part
         b_cpu = b - b_gpu
-        q_cpu = q[seg:].float().cpu()
-        # shape: (s, b * n_head, head_dim)
+        q_cpu = q[b_gpu * n_head:].float().cpu()
         k_cpu = k_cpu[:src_s, seg:, :]
         v_cpu = v_cpu[:src_s, seg:, :]
         k_cpu[src_s-1:src_s, :, :] = k_new[:, seg:, :]
         v_cpu[src_s-1:src_s, :, :] = v_new[:, seg:, :]
-        # shape: (b * n_head, head_dim, s)
-        k_cpu = k_cpu.permute(1, 2, 0)
-        # shape: (b * n_head, s, head_dim)
-        v_cpu = v_cpu.permute(1, 0, 2)
+        k_cpu = k_cpu.permute(1, 2, 0).reshape(b_cpu * cache_num_heads, head_dim, src_s)
+        v_cpu = v_cpu.permute(1, 0, 2).reshape(b_cpu * cache_num_heads, src_s, head_dim)
+
+        if gqa:
+            k_cpu = k_cpu.repeat_interleave(n_head // n_kv_head, dim=0)
+            v_cpu = v_cpu.repeat_interleave(n_head // n_kv_head, dim=0)
 
         mask_cpu = mask[b_gpu:]
         value_cpu = self._attention_value(q_cpu, k_cpu, v_cpu, mask_cpu,
@@ -566,8 +591,7 @@ class TorchDevice:
         value = torch.cat([value_gpu, value_cpu.cuda().half()], dim=0)
         return value
 
-    def mlp(self, inputs, wi, bi, wo, bo, w_ln, b_ln, donate):
-        # decompress weights
+    def mlp(self, inputs, wi, bi, wo, bo, w_ln, b_ln, donate, activation_fn='relu'):
         if wi.device.device_type == DeviceType.COMPRESSED:
             wi = wi.device.decompress(wi)
             wo = wo.device.decompress(wo)
@@ -576,12 +600,91 @@ class TorchDevice:
 
         out = F.layer_norm(inputs.data, (h,), weight=w_ln.data, bias=b_ln.data)
         out = F.linear(out, wi.data, bias=bi.data)
-        F.relu(out, inplace=True)
+        if activation_fn == 'silu':
+            F.silu(out, inplace=True)
+        elif activation_fn == 'gelu':
+            out = F.gelu(out)
+        else:
+            F.relu(out, inplace=True)
         out = F.linear(out, wo.data, bias=bo.data)
 
         out.add_(inputs.data)
         if donate[0]: inputs.delete()
         return TorchTensor.create_from_torch(out, self)
+
+    def moe(self, inputs, expert_weights, gate_w, gate_b, w_ln, b_ln,
+            num_experts, top_k, expert_capacity, donate, activation_fn='silu'):
+        if gate_w.device.device_type == DeviceType.COMPRESSED:
+            gate_w = gate_w.device.decompress(gate_w)
+            for i in range(0, len(expert_weights), 4):
+                expert_weights[i] = expert_weights[i].device.decompress(expert_weights[i])
+                expert_weights[i + 2] = expert_weights[i + 2].device.decompress(expert_weights[i + 2])
+
+        b, s, h = inputs.shape
+        total_tokens = b * s
+
+        x = F.layer_norm(inputs.data, (h,), weight=w_ln.data, bias=b_ln.data)
+
+        gate_logits = F.linear(x, gate_w.data, bias=gate_b.data)
+
+        routing_weights = F.softmax(gate_logits, dim=-1)
+        top_k_weights, top_k_indices = torch.topk(routing_weights, top_k, dim=-1)
+
+        top_k_weights = top_k_weights / torch.sum(top_k_weights, dim=-1, keepdim=True) + 1e-9
+        top_k_weights = top_k_weights / torch.sum(top_k_weights, dim=-1, keepdim=True)
+
+        x_flat = x.view(-1, h)
+        top_k_weights_flat = top_k_weights.view(-1, top_k)
+        top_k_indices_flat = top_k_indices.view(-1, top_k)
+
+        final_output = torch.zeros_like(x_flat)
+
+        for expert_idx in range(num_experts):
+            expert_mask = (top_k_indices_flat == expert_idx)
+            if not expert_mask.any():
+                continue
+
+            selected = torch.where(expert_mask.any(dim=-1))[0]
+            if selected.numel() == 0:
+                continue
+
+            batch_size = selected.numel()
+            if batch_size > expert_capacity:
+                _, top_indices = torch.topk(
+                    top_k_weights_flat[selected][expert_mask[selected]],
+                    min(expert_capacity, batch_size)
+                )
+                selected = selected[top_indices]
+                if selected.numel() == 0:
+                    continue
+
+            w1 = expert_weights[expert_idx * 4]
+            b1 = expert_weights[expert_idx * 4 + 1]
+            w2 = expert_weights[expert_idx * 4 + 2]
+            b2 = expert_weights[expert_idx * 4 + 3]
+
+            expert_input = x_flat[selected]
+
+            expert_output = F.linear(expert_input, w1.data, bias=b1.data)
+            if activation_fn == 'silu':
+                F.silu(expert_output, inplace=True)
+            elif activation_fn == 'gelu':
+                F.gelu(expert_output, inplace=True)
+            else:
+                F.relu(expert_output, inplace=True)
+            expert_output = F.linear(expert_output, w2.data, bias=b2.data)
+
+            weights = top_k_weights_flat[selected][expert_mask[selected]]
+            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-9)
+            expert_output = expert_output * weights.view(-1, 1).expand_as(expert_output)
+
+            final_output.index_add_(0, selected.expand(1, -1).squeeze(), expert_output)
+
+        final_output = final_output.view(b, s, h)
+        final_output = final_output + inputs.data
+
+        if donate[0]: inputs.delete()
+        return TorchTensor.create_from_torch(final_output, self)
 
     def synchronize(self):
         torch.cuda.synchronize()
