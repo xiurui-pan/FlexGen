@@ -272,6 +272,10 @@ class SelfAttention:
             else self.compute)
         self.attention_compute = (self.env.cpu if self.policy.cpu_cache_compute
             else self.env.gpu)
+        self.n_q_head = config.n_head
+        self.n_kv_head = config.n_kv_head if hasattr(config, 'gqa') and config.gqa else self.n_q_head
+        self.gqa = hasattr(config, 'gqa') and config.gqa
+        self.qkv_mapping = [i // (self.n_q_head // self.n_kv_head) for i in range(self.n_q_head)]
 
         self.task = None
 
@@ -280,29 +284,40 @@ class SelfAttention:
 
     def init_weight(self, weight_home, path):
         h, dtype = (self.config.input_dim, self.config.dtype)
-        path = os.path.join(os.path.join(path, f"decoder.layers.{self.layer_id}.self_attn"))
-        weight_specs = [
-            # w_q
-            ((h, h), dtype, path + ".q_proj.weight"),
-            # b_q
-            ((h,), dtype, path + ".q_proj.bias"),
-            # w_k
-            ((h, h), dtype, path + ".k_proj.weight"),
-            # b_k
-            ((h,), dtype, path + ".k_proj.bias"),
-            # w_v
-            ((h, h), dtype, path + ".v_proj.weight"),
-            # b_v
-            ((h,), dtype, path + ".v_proj.bias"),
-            # w_out
-            ((h, h), dtype, path + ".out_proj.weight"),
-            # b_out
-            ((h,), dtype, path + ".out_proj.bias"),
-            # w_ln
-            ((h,), dtype, path + "_layer_norm.weight"),
-            # b_ln
-            ((h,), dtype, path + "_layer_norm.bias"),
-        ]
+        model_type = self.config.model_type if hasattr(self.config, 'model_type') else 'opt'
+        
+        kv_dim = h
+        if self.gqa:
+            kv_dim = self.n_kv_head * (h // self.n_q_head)
+        
+        if model_type == 'qwen':
+            path = os.path.join(os.path.join(path, f"decoder.layers.{self.layer_id}.attn"))
+            weight_specs = [
+                ((h, h), dtype, path + ".q_proj.weight"),
+                ((h,), dtype, path + ".q_proj.bias"),
+                ((kv_dim, h), dtype, path + ".k_proj.weight"),
+                ((kv_dim,), dtype, path + ".k_proj.bias"),
+                ((kv_dim, h), dtype, path + ".v_proj.weight"),
+                ((kv_dim,), dtype, path + ".v_proj.bias"),
+                ((h, h), dtype, path + ".o_proj.weight"),
+                ((h,), dtype, path + ".o_proj.bias"),
+                ((h,), dtype, path + ".input_layernorm.weight"),
+                ((h,), dtype, path + ".input_layernorm.bias"),
+            ]
+        else:
+            path = os.path.join(os.path.join(path, f"decoder.layers.{self.layer_id}.self_attn"))
+            weight_specs = [
+                ((h, h), dtype, path + ".q_proj.weight"),
+                ((h,), dtype, path + ".q_proj.bias"),
+                ((kv_dim, h), dtype, path + ".k_proj.weight"),
+                ((kv_dim,), dtype, path + ".k_proj.bias"),
+                ((kv_dim, h), dtype, path + ".v_proj.weight"),
+                ((kv_dim,), dtype, path + ".v_proj.bias"),
+                ((h, h), dtype, path + ".out_proj.weight"),
+                ((h,), dtype, path + ".out_proj.bias"),
+                ((h,), dtype, path + "_layer_norm.weight"),
+                ((h,), dtype, path + "_layer_norm.bias"),
+            ]
         weights = init_weight_list(weight_specs, self.policy, self.env)
         weight_home.store(weights)
 
@@ -356,8 +371,10 @@ class SelfAttention:
                 path = 0
             dst = self.attention_compute
 
+        n_kv_heads = self.n_kv_head
+
         if path == 0:  # Direct copy
-            # shape: (s, b * n_head, head_dim)
+            # shape: (s, b * n_kv_head, head_dim)
             indices = (slice(0, self.task.prompt_len + i),
                        slice(0, k_home.shape[1]))
 
@@ -372,7 +389,7 @@ class SelfAttention:
                     (v_home, False),
                 ))
         elif path == 1:  # Copy to CPU temporary workspace
-            # shape: (s, b * n_head, head_dim)
+            # shape: (s, b * n_kv_head, head_dim)
             k_buf, v_buf = dst.next_attention_compute_workspace()
             indices = (slice(0, self.task.prompt_len + i - 1),
                        slice(0, k_home.shape[1]))
@@ -390,7 +407,7 @@ class SelfAttention:
             gpu_k_buf = k_home.data[0][0]
             gpu_v_buf = v_home.data[0][0]
 
-            # shape: (s, b * n_head, head_dim)
+            # shape: (s, b * n_kv_head, head_dim)
             k_buf, v_buf = dst.next_attention_compute_workspace()
             indices = (slice(0, self.task.prompt_len + i - 1),
                        slice(gpu_k_buf.shape[1], k_home.shape[1]))
@@ -403,7 +420,7 @@ class SelfAttention:
             raise ValueError(f"Invalid path: {path}")
 
     def store_cache(self, cache_home, cache_write_buf, i):
-        # shape: (s, b * n_head, head_dim)
+        # shape: (s, b * n_kv_head, head_dim)
         k_home, v_home = cache_home.val
         k_new, v_new = cache_write_buf.pop()
 
@@ -426,7 +443,9 @@ class SelfAttention:
 
     def forward(self, hidden, cache_read_buf, weight_read_buf, attention_mask,
                 cache_write_buf, i, k):
-        n_head = self.config.n_head
+        n_head = self.n_q_head
+        n_kv_head = self.n_kv_head
+        gqa = self.gqa
 
         donate = [False] * 14
         h, donate[0] = hidden.val, True
@@ -444,14 +463,14 @@ class SelfAttention:
         if i == 0:  # prefill
             mask, donate[1] = attention_mask.val.smart_copy(self.compute)
             h, new_k_cache, new_v_cache = self.compute.mha(h, mask, w_q, b_q,
-                w_k, b_k, w_v, b_v, w_out, b_out, w_ln, b_ln, n_head, donate,
-                self.policy.compress_cache, self.policy.comp_cache_config)
+                w_k, b_k, w_v, b_v, w_out, b_out, w_ln, b_ln, n_head, n_kv_head, gqa,
+                donate, self.policy.compress_cache, self.policy.comp_cache_config)
             cache_write_buf.store((new_k_cache, new_v_cache))
         else:  # decoding
             mask, donate[1] = attention_mask.val.smart_copy(self.attention_compute)
             (k_cache, donate[12]), (v_cache, donate[13]) = cache_read_buf.pop()
             h, new_k_cache, new_v_cache = self.compute.mha_gen(h, mask, w_q,
-                b_q, w_k, b_k, w_v, b_v, w_out, b_out, w_ln, b_ln, n_head,
+                b_q, w_k, b_k, w_v, b_v, w_out, b_out, w_ln, b_ln, n_head, n_kv_head, gqa,
                 k_cache, v_cache, donate, self.policy.attn_sparsity,
                 self.policy.compress_cache, self.policy.comp_cache_config)
             cache_write_buf.store((new_k_cache, new_v_cache))
@@ -476,14 +495,15 @@ class MLP:
 
     def init_weight(self, weight_home, path):
         h, dtype = (self.config.input_dim, self.config.dtype)
+        ffn_hidden = self.config.ffn_embed_dim
         path = os.path.join(os.path.join(path, f"decoder.layers.{self.layer_id}."))
         weight_specs = [
             # wi
-            ((4 * h, h), dtype, path + "fc1.weight"),
+            ((ffn_hidden, h), dtype, path + "fc1.weight"),
             # bi
-            ((4 * h,), dtype, path + "fc1.bias"),
+            ((ffn_hidden,), dtype, path + "fc1.bias"),
             # wo
-            ((h, 4 * h), dtype, path + "fc2.weight"),
+            ((h, ffn_hidden), dtype, path + "fc2.weight"),
             # bo
             ((h,), dtype, path + "fc2.bias"),
             # w_ln
@@ -520,6 +540,7 @@ class MLP:
                 cache_write_buf, i, k):
         donate = [False] * 7
         h, donate[0] = hidden.val, True
+        activation_fn = self.config.activation_fn if hasattr(self.config, 'activation_fn') else 'relu'
 
         if k == self.policy.num_gpu_batches - 1:
             # Clear the weight_read_buf if it is the last gpu batch
@@ -529,7 +550,111 @@ class MLP:
             ((wi, _), (bi, _), (wo, _), (bo, _),
              (w_ln, _), (b_ln, _)) = weight_read_buf.val
 
-        h = self.compute.mlp(h, wi, bi, wo, bo, w_ln, b_ln, donate)
+        h = self.compute.mlp(h, wi, bi, wo, bo, w_ln, b_ln, donate, activation_fn)
+        hidden.val = h
+
+
+class MoELayer:
+    def __init__(self, config, env, policy, layer_id):
+        self.config = config
+        self.env = env
+        self.layer_id = layer_id
+        self.policy = policy
+        self.compute = self.env.gpu
+        self.weight_load_dst = (self.compute.compressed_device if policy.compress_weight
+            else self.compute)
+        self.num_experts = config.num_experts
+        self.top_k = config.top_k
+        self.expert_capacity = config.expert_capacity
+
+        self.task = None
+
+    def set_task(self, task):
+        self.task = task
+
+    def init_weight(self, weight_home, path):
+        h, dtype = (self.config.input_dim, self.config.dtype)
+        ffn_hidden = self.config.ffn_embed_dim
+        num_experts = self.num_experts
+        path = os.path.join(os.path.join(path, f"decoder.layers.{self.layer_id}.block_sparse_moe."))
+        
+        weight_specs = []
+        for e in range(num_experts):
+            weight_specs.extend([
+                ((ffn_hidden, h), dtype, path + f"experts.{e}.w1.weight"),
+                ((ffn_hidden,), dtype, path + f"experts.{e}.w1.bias"),
+                ((h, ffn_hidden), dtype, path + f"experts.{e}.w2.weight"),
+                ((h,), dtype, path + f"experts.{e}.w2.bias"),
+            ])
+        
+        weight_specs.extend([
+            ((num_experts, h), dtype, path + "gate.weight"),
+            ((num_experts,), dtype, path + "gate.bias"),
+            ((h,), dtype, path + "ln.weight"),
+            ((h,), dtype, path + "ln.bias"),
+        ])
+        
+        weights = init_weight_list(weight_specs, self.policy, self.env)
+        weight_home.store(weights)
+
+    def load_weight(self, weight_home, weight_read_buf, k):
+        num_experts = self.num_experts
+        weights = weight_home.val
+        
+        expert_weights = []
+        for e in range(num_experts):
+            idx = e * 4
+            expert_weights.append((weights[idx], weights[idx+1], weights[idx+2], weights[idx+3]))
+        
+        gate_w = weights[num_experts * 4]
+        gate_b = weights[num_experts * 4 + 1]
+        w_ln = weights[num_experts * 4 + 2]
+        b_ln = weights[num_experts * 4 + 3]
+        
+        if k == 0:
+            dst1 = self.weight_load_dst
+            dst2 = self.compute
+            expert_tensors = []
+            for e_w1, e_b1, e_w2, e_b2 in expert_weights:
+                expert_tensors.extend([
+                    e_w1.smart_copy(dst1), e_b1.smart_copy(dst2),
+                    e_w2.smart_copy(dst1), e_b2.smart_copy(dst2)
+                ])
+            weight_read_buf.store((
+                tuple(expert_tensors),
+                gate_w.smart_copy(dst1), gate_b.smart_copy(dst2),
+                w_ln.smart_copy(dst2), b_ln.smart_copy(dst2)))
+
+    def init_cache_one_gpu_batch(self, cache_home):
+        pass  # do nothing
+
+    def load_cache(self, cache_home, cache_read_buf, i):
+        pass  # do nothing
+
+    def store_cache(self, cache_home, cache_write_buf, i):
+        pass  # do nothing
+
+    def input_act_shape_and_dtype(self, batch_size, seq_len):
+        return (batch_size, seq_len, self.config.input_dim), self.config.dtype
+
+    def forward(self, hidden, cache_read_buf, weight_read_buf, attention_mask,
+                cache_write_buf, i, k):
+        donate = [False] * (4 * self.num_experts + 5)
+        h, donate[0] = hidden.val, True
+        activation_fn = self.config.activation_fn if hasattr(self.config, 'activation_fn') else 'silu'
+        
+        if k == self.policy.num_gpu_batches - 1:
+            expert_weights, gate_w, gate_b, w_ln, b_ln = weight_read_buf.pop()
+        else:
+            expert_weights, gate_w, gate_b, w_ln, b_ln = weight_read_buf.val
+        
+        donate[1] = True
+        donate[2] = True
+        donate[3] = True
+        donate[4] = True
+        
+        h = self.compute.moe(h, expert_weights, gate_w, gate_b, w_ln, b_ln,
+                            self.num_experts, self.top_k, self.expert_capacity, donate, activation_fn)
         hidden.val = h
 
 

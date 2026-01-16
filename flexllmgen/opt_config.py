@@ -29,21 +29,39 @@ class OptConfig:
     layer_norm_eps: float = 0.00001
     pad_token_id: int = 1
     dtype: type = np.float16
+    
+    moe: bool = False
+    num_experts: int = 8
+    expert_capacity: int = 64
+    top_k: int = 2
+    
+    gqa: bool = False
+    n_kv_head: int = None
+    
+    model_type: str = "opt"
+
+    def __post_init__(self):
+        if self.gqa and self.n_kv_head is None:
+            self.n_kv_head = self.n_head // 2
 
     def model_bytes(self):
         h = self.input_dim
-        return 	2 * (self.num_hidden_layers * (
-        # self-attention
-        h * (3 * h + 1) + h * (h + 1) +
-        # mlp
-        h * (4 * h + 1) + h * 4 * (h + 1) +
-        # layer norm
-        h * 4) +
-        # embedding
-        self.vocab_size * (h + 1))
+        if self.moe:
+            return 2 * (self.num_hidden_layers * (
+            h * (3 * h + 1) + h * (h + 1) +
+            h * (4 * h + 1) * self.num_experts + h * 4 * (h + 1) * self.num_experts +
+            h * self.num_experts + h * 4) +
+            self.vocab_size * (h + 1))
+        else:
+            return 2 * (self.num_hidden_layers * (
+            h * (3 * h + 1) + h * (h + 1) +
+            h * (4 * h + 1) + h * 4 * (h + 1) +
+            h * 4) +
+            self.vocab_size * (h + 1))
 
     def cache_bytes(self, batch_size, seq_len):
-        return 2 * batch_size * seq_len * self.num_hidden_layers * self.input_dim * 2
+        n_kv_heads = self.n_kv_head if self.gqa else self.n_head
+        return 2 * batch_size * seq_len * self.num_hidden_layers * self.input_dim // self.n_head * n_kv_heads * 2
 
     def hidden_bytes(self, batch_size, seq_len):
         return batch_size * seq_len * self.input_dim * 2
@@ -119,6 +137,46 @@ def get_opt_config(name, **kwargs):
             max_seq_len=2048, num_hidden_layers=24, n_head=96,
             hidden_size=12288, input_dim=12288, ffn_embed_dim=12288 * 4,
         )
+    elif "qwen" in arch_name:
+        if arch_name in ["qwen-3-8b", "qwen3-8b"]:
+            config = OptConfig(name=name,
+                max_seq_len=32768, num_hidden_layers=32, n_head=16,
+                hidden_size=4096, input_dim=4096, ffn_embed_dim=4096 * 4,
+                vocab_size=151936, pad_token_id=151935, activation_fn="silu",
+                gqa=True, n_kv_head=8, model_type="qwen",
+            )
+        elif arch_name in ["qwen-3-72b", "qwen3-72b"]:
+            config = OptConfig(name=name,
+                max_seq_len=32768, num_hidden_layers=80, n_head=24,
+                hidden_size=8192, input_dim=8192, ffn_embed_dim=8192 * 4,
+                vocab_size=151936, pad_token_id=151935, activation_fn="silu",
+                gqa=True, n_kv_head=8, model_type="qwen",
+            )
+        elif arch_name in ["qwen-3-405b", "qwen3-405b"]:
+            config = OptConfig(name=name,
+                max_seq_len=32768, num_hidden_layers=120, n_head=32,
+                hidden_size=12288, input_dim=12288, ffn_embed_dim=12288 * 4,
+                vocab_size=151936, pad_token_id=151935, activation_fn="silu",
+                gqa=True, n_kv_head=8, model_type="qwen",
+            )
+        elif arch_name in ["qwen-3-moe-72b", "qwen3-moe-72b", "qwen-3-72b-moe", "qwen3-72b-moe"]:
+            config = OptConfig(name=name,
+                max_seq_len=32768, num_hidden_layers=48, n_head=64,
+                hidden_size=8192, input_dim=8192, ffn_embed_dim=8192 * 4,
+                vocab_size=151936, pad_token_id=151935, activation_fn="silu",
+                gqa=True, n_kv_head=8, model_type="qwen",
+                moe=True, num_experts=128, expert_capacity=64, top_k=2,
+            )
+        elif arch_name in ["qwen-3-moe-128b", "qwen3-moe-128b", "qwen-3-128b-moe", "qwen3-128b-moe"]:
+            config = OptConfig(name=name,
+                max_seq_len=32768, num_hidden_layers=64, n_head=32,
+                hidden_size=12288, input_dim=12288, ffn_embed_dim=12288 * 4,
+                vocab_size=151936, pad_token_id=151935, activation_fn="silu",
+                gqa=True, n_kv_head=8, model_type="qwen",
+                moe=True, num_experts=256, expert_capacity=64, top_k=2,
+            )
+        else:
+            raise ValueError(f"Qwen-3 model not supported: {name}")
     else:
         raise ValueError(f"Invalid model name: {name}")
 
@@ -229,6 +287,25 @@ def download_opt_weights(model_name, path):
         hf_model_name = "facebook/" + model_name
     elif "galactica" in model_name:
         hf_model_name = "facebook/" + model_name
+    elif "qwen-3" in model_name:
+        if "moe" in model_name:
+            if "72b" in model_name.lower():
+                hf_model_name = "Qwen/Qwen3-72B-MoE"
+            elif "128b" in model_name.lower():
+                hf_model_name = "Qwen/Qwen3-128B-MoE"
+            else:
+                raise ValueError(f"Unknown Qwen-3 MoE model: {model_name}")
+        else:
+            if "8b" in model_name.lower():
+                hf_model_name = "Qwen/Qwen3-8B"
+            elif "72b" in model_name.lower():
+                hf_model_name = "Qwen/Qwen3-72B"
+            elif "405b" in model_name.lower():
+                hf_model_name = "Qwen/Qwen3-405B"
+            else:
+                raise ValueError(f"Unknown Qwen-3 model: {model_name}")
+    else:
+        raise ValueError(f"Invalid model name: {model_name}")
 
     folder = snapshot_download(hf_model_name, allow_patterns="*.bin")
     bin_files = glob.glob(os.path.join(folder, "*.bin"))
